@@ -78,6 +78,62 @@ const REST_START: u64 = 600;
 const REST_IDLE: u64 = 300;
 const REST_LOOK: u64 = 30;
 
+/// Lock-free ring size for tracking ready-table borrows by `Tex::id`.
+const USED_RING: usize = 4096;
+/// Smaller alias-pool render targets are not worth reclaiming individually.
+pub(super) const COLD_MIN_BYTES: u64 = 1 << 20;
+/// How often cold alias-pool render targets are checked in world play, and per-sweep bounds.
+const COLD_LOOK: u64 = 60;
+const COLD_BATCH_TARGETS: usize = 6;
+/// Active world-play rest windows before cold reclamation:
+/// - `< 10 GiB` cards: 600 world frames (~20 s), or 300 (~10 s) when `Pressure::Tight`.
+/// - `>= 10 GiB` cards: 1,800 world frames (~60 s, matching `IDLE`), or 900 when `Pressure::Tight`.
+pub(super) const COLD_REST_TIGHT: u64 = 600;
+pub(super) const COLD_REST_TIGHT_PRESSURE: u64 = 300;
+pub(super) const COLD_REST_ROOMY: u64 = 1800;
+pub(super) const COLD_REST_ROOMY_PRESSURE: u64 = 900;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ColdMode {
+    Off,
+    Auto,
+    Always,
+}
+
+fn cold_mode_of(cold: Option<&str>, guard_on: bool) -> ColdMode {
+    match cold.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => ColdMode::Off,
+        Some("always") => ColdMode::Always,
+        Some("1" | "on" | "true" | "yes" | "auto") => ColdMode::Auto,
+        _ if guard_on => ColdMode::Auto,
+        _ => ColdMode::Off,
+    }
+}
+
+pub(super) fn cold_mode() -> ColdMode {
+    static MODE: OnceLock<ColdMode> = OnceLock::new();
+    *MODE.get_or_init(|| cold_mode_of(std::env::var("LARP_COLD_TARGETS").ok().as_deref(), super::pressure::enabled()))
+}
+
+pub(super) fn cold_base_rest(tight_card: bool, pressure: Pressure) -> u64 {
+    match (tight_card, pressure == Pressure::Tight) {
+        (true, true) => COLD_REST_TIGHT_PRESSURE,
+        (true, false) => COLD_REST_TIGHT,
+        (false, true) => COLD_REST_ROOMY_PRESSURE,
+        (false, false) => COLD_REST_ROOMY,
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ColdMeta {
+    evicted: bool,
+    tight_card: bool,
+    pinned: bool,
+    returns: u32,
+    soon_returns: u32,
+    evicted_at: u64,
+}
+
 /// `LARP_PC_RENDER_IDLE_TARGETS=1`: opt-in release of idle 4K targets (off by default because persistent-descriptor sampling is not tracked on the CPU).
 fn asked_to_rest(said: Option<&str>) -> bool {
     said.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
@@ -336,12 +392,17 @@ pub(crate) struct Tex {
     pub(crate) in_place: Option<InPlace>,
     /// How the title lays it out in its memory (`D3D12_TEXTURE_LAYOUT`, its own numbers and all).
     pub(crate) laid: u32,
+    /// Title address of the texture object, and whether it lies in the console alias pool (`system::memory::in_pool`).
+    pub(crate) address: u64,
+    pub(crate) in_alias_pool: bool,
     /// A window has shown it: it stays for good.
     pub(crate) presented: AtomicBool,
-    /// It may be given back when it is idle ([`may_rest`]).
+    /// It may be given back when it is idle ([`may_rest`] or cold alias-pool reclamation).
     pub(crate) rests: bool,
     /// The last frame something used it.
     used: AtomicU64,
+    /// The last active world-play frame something used it.
+    play_used: AtomicU64,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -1083,8 +1144,9 @@ pub(crate) struct Textures {
     /// None when disabled or when making test textures unrelated to the engine.
     trackers: Option<usize>,
     live: RwLock<Live>,
-    /// Objects of textures the card writes, by the address of their memory: the last that was made there.
+    /// Objects of textures the card writes, by the address of their memory: the last that was made there, and the reverse map.
     targets: RwLock<Map<u64, usize>>,
+    address_of: RwLock<Map<usize, u64>>,
     /// Objects of textures that are only copied into, by the address of their memory or their handle.
     copied: RwLock<Map<u64, usize>>,
     next: AtomicU32,
@@ -1108,6 +1170,14 @@ pub(crate) struct Textures {
     /// The frame in which it did not come to that. (Held by whoever makes room.)
     in_vain: Mutex<Option<u64>>,
     frame: AtomicU64,
+    /// Monotonic counter of rendered 3D world frames (paused in menus and loading screens).
+    play_frame: AtomicU64,
+    /// Lock-free table of `play_frame` stamps indexed by `tex.id % USED_RING` for ready-table borrows.
+    used_by_id: Box<[AtomicU64]>,
+    /// Per-object backoff and recurrence-pinning state for cold alias-pool target reclamation.
+    cold_meta: Mutex<Map<usize, ColdMeta>>,
+    #[cfg(test)]
+    test_alias_objects: Mutex<HashSet<usize>>,
     /// Opted in ([`asked_to_rest`]).
     pub(crate) rest_targets: bool,
     /// Those that may be given back when idle, by their objects.
@@ -1137,6 +1207,11 @@ pub(crate) struct Counts {
     /// Given back because they were idle, and their bytes.
     pub(crate) rested: AtomicU64,
     pub(crate) rested_bytes: AtomicU64,
+    /// Reclaimed cold alias-pool targets, their bytes, rebirths, and recurring targets pinned after rebirth.
+    pub(crate) cold_evicted: AtomicU64,
+    pub(crate) cold_evicted_bytes: AtomicU64,
+    pub(crate) cold_returned: AtomicU64,
+    pub(crate) cold_pinned: AtomicU64,
     /// Depth textures that got twins, those of them that got them again, and those that got none for want of memory.
     pub(crate) twins: AtomicU64,
     twins_again: AtomicU64,
@@ -1210,6 +1285,7 @@ impl Textures {
             trackers: None,
             live: RwLock::new(Live { by_object: Map::default(), index: on("LARP_PC_TEXTURES_INDEX").then(Index::default) }),
             targets: RwLock::default(),
+            address_of: RwLock::default(),
             copied: RwLock::default(),
             next: AtomicU32::new(1),
             wrote: Mutex::default(),
@@ -1225,6 +1301,11 @@ impl Textures {
             room: OnceLock::new(),
             in_vain: Mutex::default(),
             frame: AtomicU64::new(0),
+            play_frame: AtomicU64::new(1),
+            used_by_id: (0..USED_RING).map(|_| AtomicU64::new(0)).collect(),
+            cold_meta: Mutex::default(),
+            #[cfg(test)]
+            test_alias_objects: Mutex::default(),
             rest_targets: asked_to_rest(std::env::var("LARP_PC_RENDER_IDLE_TARGETS").ok().as_deref()),
             resting: Mutex::default(),
             rested: OnceLock::new(),
@@ -1399,9 +1480,12 @@ impl Textures {
             own_bytes,
             in_place: None,
             laid: 0,
+            address: 0,
+            in_alias_pool: false,
             presented: AtomicBool::new(false),
             rests: false,
             used: AtomicU64::new(0),
+            play_used: AtomicU64::new(self.play_frame.load(Relaxed)),
         };
         self.name(&tex, std::iter::once(&tex.resource));
         if let Some(twins) = tex.twins() {
@@ -1460,6 +1544,7 @@ impl Textures {
     /// the views of it are written, before anybody says a word about it to the card. `false`: they cannot write it.
     #[inline]
     pub(crate) fn to_write(&self, object: usize, t: &Arc<Tex>) -> bool {
+        self.used(t);
         let Some(b) = &t.beside else { return t.flags & UNORDERED != 0 };
         // (In this order: [`Self::evict`] looks at the two the other way round, so one of us sees the other.)
         b.used.store(self.frame.load(Relaxed), SeqCst);
@@ -1713,9 +1798,26 @@ impl Textures {
         match made {
             Ok(mut t) => {
                 (t.laid, t.in_place) = (words[11], self.in_place(&t, object, words));
+                let address = self.address_of.read().unwrap_or_else(|e| e.into_inner()).get(&object).copied().unwrap_or(0);
+                let in_pool = (address != 0 && !super::files::is_handle(address) && crate::system::memory::in_pool(address)) || {
+                    #[cfg(test)]
+                    {
+                        self.test_alias_objects.lock().unwrap_or_else(|e| e.into_inner()).contains(&object)
+                    }
+                    #[cfg(not(test))]
+                    {
+                        false
+                    }
+                };
+                t.address = address;
+                t.in_alias_pool = in_pool;
                 let now = self.frame.load(Relaxed);
-                t.rests = self.rest_targets && may_rest(&t.title, t.in_place.is_some(), now);
+                let now_play = self.play_frame.load(Relaxed);
+                let idle_4k = self.rest_targets && may_rest(&t.title, t.in_place.is_some(), now);
+                let cold_eligible = in_pool && t.in_place.is_none() && t.own_bytes >= COLD_MIN_BYTES && cold_mode() != ColdMode::Off;
+                t.rests = idle_4k || cold_eligible;
                 t.used = AtomicU64::new(now);
+                t.play_used = AtomicU64::new(now_play);
                 let t = Arc::new(t);
                 #[cfg(test)]
                 tests::MEANWHILE.take().into_iter().for_each(|f| f());
@@ -1729,13 +1831,37 @@ impl Textures {
                     }
                     Published::New { replaced } => replaced,
                 };
+                if cold_eligible {
+                    let mut all_meta = self.cold_meta.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(meta) = all_meta.get_mut(&object)
+                        && meta.evicted
+                    {
+                        meta.evicted = false;
+                        meta.returns = meta.returns.saturating_add(1);
+                        let tight_card = meta.tight_card;
+                        let base = cold_base_rest(tight_card, Pressure::Normal);
+                        if now_play.saturating_sub(meta.evicted_at) < base.saturating_mul(2) {
+                            meta.soon_returns = meta.soon_returns.saturating_add(1);
+                        }
+                        let should_pin = if tight_card {
+                            meta.soon_returns >= 2 || meta.returns >= 3
+                        } else {
+                            meta.soon_returns >= 1 || meta.returns >= 2
+                        };
+                        if should_pin && !meta.pinned {
+                            meta.pinned = true;
+                            self.counts.cold_pinned.fetch_add(1, Relaxed);
+                        }
+                        self.counts.cold_returned.fetch_add(1, Relaxed);
+                    }
+                }
                 self.counts.made.fetch_add(1, Relaxed);
                 self.counts.in_place.fetch_add(t.in_place.is_some().into(), Relaxed);
                 if let Some(before) = before {
                     self.counts.again.fetch_add(1, Relaxed);
                     self.retire(before);
                 }
-                if t.rests {
+                if idle_4k {
                     self.resting.lock().unwrap_or_else(|e| e.into_inner()).push((object, Arc::downgrade(&t)));
                 }
                 if let Some(tell) = self.born.get() {
@@ -1755,6 +1881,7 @@ impl Textures {
     pub(crate) fn made_at(&self, address: u64, object: usize) {
         if address != 0 {
             self.targets.write().unwrap_or_else(|e| e.into_inner()).insert(address, object);
+            self.address_of.write().unwrap_or_else(|e| e.into_inner()).insert(object, address);
         }
     }
     /// The last one it made there, for a view that names it by the address.
@@ -1776,6 +1903,8 @@ impl Textures {
         if let Some(id) = self.id_of(object) {
             self.released(object, id);
         }
+        self.address_of.write().unwrap_or_else(|e| e.into_inner()).remove(&object);
+        self.cold_meta.lock().unwrap_or_else(|e| e.into_inner()).remove(&object);
     }
 
     fn forget_address(&self, object: usize, address: u64) {
@@ -2071,6 +2200,154 @@ impl Textures {
         if t.used.load(Relaxed) != now {
             t.used.store(now, Relaxed);
         }
+        let play = self.play_frame.load(Relaxed);
+        if t.play_used.load(Relaxed) != play {
+            t.play_used.store(play, Relaxed);
+        }
+    }
+
+    /// Lock-free touch from ready-table borrows (`Views::write_entry`) where only `Tex::id` is at hand.
+    #[inline]
+    pub(crate) fn touch_id(&self, id: u32) {
+        if id != 0 {
+            let play = self.play_frame.load(Relaxed);
+            let slot = &self.used_by_id[(id as usize) & (USED_RING - 1)];
+            if slot.load(Relaxed) != play {
+                slot.store(play, Relaxed);
+            }
+        }
+    }
+
+    #[inline]
+    fn last_touched(&self, t: &Tex) -> u64 {
+        t.play_used.load(Relaxed).max(self.used_by_id[(t.id as usize) & (USED_RING - 1)].load(Relaxed))
+    }
+
+    #[cfg(test)]
+    pub(super) fn mark_alias_object_for_test(&self, object: usize) {
+        self.test_alias_objects.lock().unwrap_or_else(|e| e.into_inner()).insert(object);
+    }
+
+    #[cfg(test)]
+    pub(super) fn advance_play_frame(&self, delta: u64) {
+        self.play_frame.fetch_add(delta, Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(super) fn reclaim_cold_for_test(&self, tight_card: bool) -> u64 {
+        self.reclaim_cold_with(true, tight_card, Pressure::Normal, false)
+    }
+
+    /// Reclaims cold alias-pool render targets (`in_pool`, `>= 1 MiB`) back to `NULL` views and `Unborn`
+    /// entries when VRAM exceeds the card tier's high-water mark, pinning recurring gameplay targets so
+    /// steady-state play avoids repeated `CreateCommittedResource3` rebirth hitches.
+    fn reclaim_cold_alias(&self) -> u64 {
+        let mode = cold_mode();
+        if mode == ColdMode::Off {
+            return 0;
+        }
+        let dedicated = card::get().map_or(0, |c| c.memory);
+        let [used, room] = {
+            let seen = card::seen();
+            if seen[1] != 0 { seen } else { card::memory_used().unwrap_or([0, 0]) }
+        };
+        let tight_card = super::pressure::is_tight_card(dedicated, room);
+        let pressure = limit::pressure();
+        let short = card::short();
+        if mode != ColdMode::Always {
+            if room == 0 && !short && pressure != Pressure::Tight {
+                return 0;
+            }
+            let (_, target) = super::pressure::target_for(room, dedicated);
+            let high_water_pct = if tight_card { 88 } else { 90 };
+            let high_water = target.saturating_mul(high_water_pct) / 100;
+            if !short && pressure != Pressure::Tight && used < high_water {
+                return 0;
+            }
+        }
+        self.reclaim_cold_with(mode == ColdMode::Always, tight_card, pressure, short)
+    }
+
+    fn reclaim_cold_with(&self, force: bool, tight_card: bool, pressure: Pressure, short: bool) -> u64 {
+        let (cap_bytes, mut excess) = if force || short || pressure == Pressure::Tight {
+            (128 << 20, u64::MAX)
+        } else {
+            let dedicated = card::get().map_or(0, |c| c.memory);
+            let [used, room] = {
+                let seen = card::seen();
+                if seen[1] != 0 { seen } else { card::memory_used().unwrap_or([0, 0]) }
+            };
+            let (_, target) = super::pressure::target_for(room, dedicated);
+            let high_water = target.saturating_mul(if tight_card { 88 } else { 90 }) / 100;
+            let over = used >= target;
+            (if over { 128 << 20 } else { 64 << 20 }, used.saturating_sub(high_water).max(COLD_MIN_BYTES))
+        };
+        let now_play = self.play_frame.load(Relaxed);
+        let base_rest = cold_base_rest(tight_card, pressure);
+        let mut candidates: Vec<(usize, Arc<Tex>, u64, u64)> = {
+            let live = self.live.read().unwrap_or_else(|e| e.into_inner());
+            let copied = self.copied.read().unwrap_or_else(|e| e.into_inner());
+            let meta = self.cold_meta.lock().unwrap_or_else(|e| e.into_inner());
+            live.by_object
+                .iter()
+                .filter_map(|(&object, t)| {
+                    if !t.in_alias_pool || t.in_place.is_some() || t.presented.load(Relaxed) {
+                        return None;
+                    }
+                    let bytes = t.bytes();
+                    if bytes < COLD_MIN_BYTES || (t.address != 0 && copied.get(&t.address) == Some(&object)) {
+                        return None;
+                    }
+                    let m = meta.get(&object).copied().unwrap_or_default();
+                    if m.pinned && !short {
+                        return None;
+                    }
+                    let rest_needed = base_rest << m.returns.min(3);
+                    let touched = self.last_touched(t);
+                    (now_play.saturating_sub(touched) >= rest_needed).then_some((object, t.clone(), bytes, now_play.saturating_sub(rest_needed)))
+                })
+                .collect()
+        };
+        if candidates.is_empty() {
+            return 0;
+        }
+        candidates.sort_unstable_by_key(|c| (std::cmp::Reverse(c.2), c.0));
+        let (mut freed, mut count) = (0u64, 0usize);
+        for (object, candidate, bytes, max_touched) in candidates {
+            if freed >= cap_bytes || excess == 0 || count >= COLD_BATCH_TARGETS {
+                break;
+            }
+            let evicted = {
+                let mut live = self.live.write().unwrap_or_else(|e| e.into_inner());
+                let still_cold = live
+                    .by_object
+                    .get(&object)
+                    .is_some_and(|t| t.id == candidate.id && !t.presented.load(Relaxed) && self.last_touched(t) <= max_touched);
+                if !still_cold {
+                    continue;
+                }
+                let Some(t) = live.remove(object, candidate.id, self.opt2) else { continue };
+                t
+            };
+            {
+                let mut meta = self.cold_meta.lock().unwrap_or_else(|e| e.into_inner());
+                let entry = meta.entry(object).or_default();
+                entry.evicted = true;
+                entry.tight_card = tight_card;
+                entry.evicted_at = now_play;
+            }
+            let actual = evicted.bytes();
+            self.counts.cold_evicted.fetch_add(1, Relaxed);
+            self.counts.cold_evicted_bytes.fetch_add(actual, Relaxed);
+            if let Some(tell) = self.rested.get() {
+                tell(object);
+            }
+            self.retire(evicted);
+            freed = freed.saturating_add(actual);
+            excess = excess.saturating_sub(bytes);
+            count += 1;
+        }
+        freed
     }
 
     /// Whether the object's texture is still the one with this number. (No use of it.)
@@ -2146,6 +2423,10 @@ impl Textures {
     /// A frame ended: what was released [`FRAMES`] ago is used by no list.
     pub(crate) fn frame(&self) {
         let now = self.frame.fetch_add(1, Relaxed) + 1;
+        let in_world = super::frames::in_world_now();
+        if in_world {
+            self.play_frame.fetch_add(1, Relaxed);
+        }
         let mut done = Vec::new();
         let mut bytes = 0;
         {
@@ -2198,6 +2479,9 @@ impl Textures {
         self.trim(now, limit::pressure());
         if now % REST_LOOK == 0 {
             self.rest(now);
+        }
+        if in_world && now.is_multiple_of(COLD_LOOK) {
+            self.reclaim_cold_alias();
         }
     }
 
@@ -2263,7 +2547,7 @@ impl Textures {
         let held: Vec<_> = self.held.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|h| h.tex.upgrade()).collect();
         let held_bytes: u64 = held.iter().map(|t| t.bytes()).sum();
         format!(
-            "textures: {there} there with {} MiB; {} given back as idle with {} MiB; {} made ({} at a used address, {} released, {} failed, {} depth ones with another for shaders to write, {} in place of a file's), {} MiB asked for in all; {} the title's processor \
+            "textures: {there} there with {} MiB; {} given back as idle with {} MiB; {} cold-reclaimed with {} MiB ({} reborn, {} pinned); {} made ({} at a used address, {} released, {} failed, {} depth ones with another for shaders to write, {} in place of a file's), {} MiB asked for in all; {} the title's processor \
              may read, for which {} copies carried {} MiB ({} put off by a frame, {} with {} MiB left out as nobody has the address; in each of the last {} frames {:.1} with {:.2} MiB, and {:.1} \
              with {:.2} MiB left out); live flags (overlap): {targets} targets, {depth} depth, {unordered} UAV; {twins} extra planes, {in_place} in place; {} MiB retired, {} allocation queries reused{ahead}; \
              twins: {have} of {may} depth ones shaders may write have theirs, twins_mib {} ({} made again, {} refused; {} evicted with {} MiB, {} MiB of them on their way); \
@@ -2271,6 +2555,10 @@ impl Textures {
             bytes >> 20,
             c.rested.load(Relaxed),
             c.rested_bytes.load(Relaxed) >> 20,
+            c.cold_evicted.load(Relaxed),
+            c.cold_evicted_bytes.load(Relaxed) >> 20,
+            c.cold_returned.load(Relaxed),
+            c.cold_pinned.load(Relaxed),
             c.made.load(Relaxed),
             c.again.load(Relaxed),
             c.released.load(Relaxed),
@@ -3515,6 +3803,14 @@ mod tests {
         }
         assert!(asked_to_rest(Some("1")) && asked_to_rest(Some("on")) && asked_to_rest(Some(" true ")));
         assert!(!asked_to_rest(None) && !asked_to_rest(Some("")) && !asked_to_rest(Some("0")) && !asked_to_rest(Some(" 0 ")));
+        assert_eq!(cold_mode_of(None, true), ColdMode::Auto);
+        assert_eq!(cold_mode_of(None, false), ColdMode::Off);
+        assert_eq!(cold_mode_of(Some("always"), false), ColdMode::Always);
+        assert_eq!(cold_mode_of(Some("0"), true), ColdMode::Off);
+        assert_eq!(cold_base_rest(true, Pressure::Normal), COLD_REST_TIGHT);
+        assert_eq!(cold_base_rest(true, Pressure::Tight), COLD_REST_TIGHT_PRESSURE);
+        assert_eq!(cold_base_rest(false, Pressure::Normal), COLD_REST_ROOMY);
+        assert_eq!(cold_base_rest(false, Pressure::Tight), COLD_REST_ROOMY_PRESSURE);
     }
 
     fn cases_first() -> [u32; 14] {

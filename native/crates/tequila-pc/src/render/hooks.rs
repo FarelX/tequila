@@ -1121,7 +1121,7 @@ impl State {
         let ours = |line: String| tracing::info!("PC renderer: {line}");
         let other = |line: Option<String>| line.into_iter().for_each(|line| tracing::info!("{line}"));
         match part {
-            0 => ours(r.line()),
+            0 => ours(format!("{}; {}", r.line(), super::pressure::line())),
             1 => ours(r.kept.line()),
             2 => ours(r.space.line()),
             3 => ours(r.textures.line()),

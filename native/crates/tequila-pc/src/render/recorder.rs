@@ -657,6 +657,7 @@ impl Renderer {
     /// The engine ended a frame. What is given back by the number of frames goes on if it counts ([`super::ends`]).
     pub(crate) fn frame(&self) {
         super::card::look();
+        super::pressure::frame();
         if !self.ends.frame(Instant::now(), |when| self.lists.through(when)) {
             return;
         }

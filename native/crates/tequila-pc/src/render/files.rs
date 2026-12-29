@@ -1634,7 +1634,7 @@ impl Files {
         let spare = reclaimable(all, spare, super::card::adaptive_trim());
         let recycle = Recycle { pressure, short: super::card::short(), trim: super::dlss_inputs::vram_trim() };
         let most = recycle.limit(budget, spare, kept, beside, kept_asked());
-        let target = under_pressure(most, budget, pressure, limit::trims().cache);
+        let target = super::pressure::kept_cap(under_pressure(most, budget, pressure, limit::trims().cache), budget);
         let gone = if stream_opt() { books.store.trim_into(target, Some(&mut retired)) } else { books.store.trim(target) };
         if target < most && kept > target {
             self.counts.pressure_trimmed.fetch_add(kept - books.store.kept_bytes, Relaxed);

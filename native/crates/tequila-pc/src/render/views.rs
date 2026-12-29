@@ -1590,6 +1590,9 @@ impl Views {
         // A self-originating record cannot borrow. Go straight to the normal
         // record path, which takes making(place) when rebuilding its own view.
         if place < TITLE && !structure && let Some(lender) = records::origin(&w) && (!self.options.opt3 || lender != place) {
+            if let Some(id) = self.texture_of.get(lender as usize).map(|t| t.load(Relaxed)).filter(|&id| id != 0) {
+                self.textures.touch_id(id);
+            }
             let sum = sum.unwrap_or_else(|| records::sum(&w));
             // As a rule the place borrows from there already. Then nothing is written, and nobody need be kept out.
             // Never mutate `places` without holding `making(place)`: only a pure read-only check may skip the lock.
@@ -2044,8 +2047,15 @@ impl Views {
 
     /// The object's texture was given back: the slots that show it show nothing until there is another, like those of one nothing was done with.
     pub(crate) fn rested(&self, object: usize) {
-        let Some(all) = self.large().remove(&object) else { return };
+        let mut all = self.large().remove(&object).unwrap_or_default();
+        if let Some(beside) = self.beside().remove(&object) {
+            all.extend(beside);
+        }
+        if all.is_empty() {
+            return;
+        }
         self.anew(object, all);
+        self.went.fetch_add(1, Release);
     }
 
     fn large(&self) -> MutexGuard<'_, Map<usize, Vec<Unborn>>> {
@@ -4994,6 +5004,74 @@ mod tests {
         }
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+
+    #[test]
+    fn cold_alias_pool_targets_demote_rebirth_with_backoff_and_pin_on_recurrence() {
+        use super::super::textures::{COLD_REST_ROOMY, COLD_REST_TIGHT};
+        let Some(gpu) = Gpu::get() else { return };
+        if super::super::textures::cold_mode() == super::super::textures::ColdMode::Off {
+            return;
+        }
+        let (textures, v) = running(&gpu, false);
+        // 1024x1024 RGBA8 target (~4 MiB >= COLD_MIN_BYTES).
+        let shape = target(1024, 1024);
+        let object = 0xb000usize;
+        textures.mark_alias_object_for_test(object);
+        let tex = textures.of(object, &shape).expect("alias target");
+        let first_id = tex.id;
+        drop(tex);
+        v.own(200, object, &shape, None, false);
+        assert_eq!(v.shown(200), Some(format!("tex{first_id}")));
+
+        // On < 10 GiB cards, base rest window is COLD_REST_TIGHT (600 active world frames).
+        textures.advance_play_frame(COLD_REST_TIGHT - 1);
+        assert_eq!(textures.reclaim_cold_for_test(true), 0);
+        textures.advance_play_frame(1);
+        assert!(textures.reclaim_cold_for_test(true) >= 4 << 20);
+        assert_eq!(there(&textures, object), None);
+        assert_eq!(v.shown(200), None);
+        assert!(!v.is_stale(200));
+
+        // First soon-return doubles the required rest window (2 * COLD_REST_TIGHT).
+        textures.advance_play_frame(10);
+        let second_id = textures.of(object, &shape).expect("reborn target").id;
+        assert_ne!(first_id, second_id);
+        assert_eq!(v.shown(200), Some(format!("tex{second_id}")));
+        assert_eq!(textures.counts.cold_returned.load(Relaxed), 1);
+        assert_eq!(textures.counts.cold_pinned.load(Relaxed), 0);
+        textures.advance_play_frame(COLD_REST_TIGHT);
+        assert_eq!(textures.reclaim_cold_for_test(true), 0, "backoff holds reborn target for 2x rest");
+        textures.advance_play_frame(COLD_REST_TIGHT);
+        assert!(textures.reclaim_cold_for_test(true) >= 4 << 20);
+
+        // Second soon-return pins the recurring target so steady-state play stops churning it.
+        textures.advance_play_frame(10);
+        let third_id = textures.of(object, &shape).expect("pinned target").id;
+        assert_eq!(v.shown(200), Some(format!("tex{third_id}")));
+        assert_eq!(textures.counts.cold_returned.load(Relaxed), 2);
+        assert_eq!(textures.counts.cold_pinned.load(Relaxed), 1);
+        textures.advance_play_frame(COLD_REST_ROOMY * 8);
+        assert_eq!(textures.reclaim_cold_for_test(true), 0, "pinned recurring target no longer churns");
+        assert_eq!(there(&textures, object), Some(third_id));
+
+        // On >= 10 GiB cards, even a single soon-return pins the recurring pass immediately.
+        let roomy_obj = 0xc000usize;
+        textures.mark_alias_object_for_test(roomy_obj);
+        let r1 = textures.of(roomy_obj, &shape).expect("roomy alias target").id;
+        v.own(201, roomy_obj, &shape, None, false);
+        assert_eq!(v.shown(201), Some(format!("tex{r1}")));
+        textures.advance_play_frame(COLD_REST_ROOMY - 1);
+        assert_eq!(textures.reclaim_cold_for_test(false), 0);
+        textures.advance_play_frame(1);
+        assert!(textures.reclaim_cold_for_test(false) >= 4 << 20);
+        textures.advance_play_frame(30);
+        let r2 = textures.of(roomy_obj, &shape).expect("roomy reborn").id;
+        assert_eq!(v.shown(201), Some(format!("tex{r2}")));
+        assert_eq!(textures.counts.cold_pinned.load(Relaxed), 2);
+        textures.advance_play_frame(COLD_REST_ROOMY * 8);
+        assert_eq!(textures.reclaim_cold_for_test(false), 0);
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 }
 

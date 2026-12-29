@@ -1369,6 +1369,7 @@ impl Card {
             return Vec::new();
         }
         self.look(pace, jobs);
+        let list_most = super::pressure::list_budget(AT_ONCE);
         let mut batch = Batch::default();
         let mut deferred = HashSet::default();
         let pick = |j: &Job| {
@@ -1378,7 +1379,7 @@ impl Card {
                 return false;
             }
             let goes = batch.pick(pace, j.handle, j.kept.is_some(), j.bytes());
-            if self.options.skip_empty && !goes && !j.cache_hit() && batch.bytes < AT_ONCE {
+            if self.options.skip_empty && !goes && !j.cache_hit() && batch.bytes < list_most {
                 deferred.insert(Arc::as_ptr(&j.into));
             }
             goes
@@ -1389,7 +1390,7 @@ impl Card {
             let mut go = Vec::new();
             let (mut bytes, mut waiting) = (0, 0);
             for _ in 0..jobs.len() {
-                if self.options.opt2 && bytes >= AT_ONCE {
+                if self.options.opt2 && bytes >= list_most {
                     // The list is full: nothing behind goes. Those left for later get their place in front of it again.
                     jobs.rotate_right(waiting);
                     break;
@@ -1756,10 +1757,12 @@ impl Batch {
     /// A first view always goes unless an earlier job for its handle waits. Finer levels share the frame's budget,
     /// except for the first and for handles somebody waits for ([`Card::hurry`]).
     fn pick(&mut self, pace: &mut Pace, handle: u64, finer: bool, bytes: u64) -> bool {
-        if self.bytes >= AT_ONCE || self.waiting.contains(&handle) {
+        let list_most = super::pressure::list_budget(AT_ONCE);
+        let finer_most = super::pressure::finer_budget(FINER_A_FRAME);
+        if self.bytes >= list_most || self.waiting.contains(&handle) {
             return false;
         }
-        if finer && bytes > 0 && pace.spent > 0 && pace.spent + bytes > FINER_A_FRAME && !pace.hurried.contains(&handle) {
+        if finer && bytes > 0 && pace.spent > 0 && pace.spent + bytes > finer_most && !pace.hurried.contains(&handle) {
             self.waiting.insert(handle);
             return false;
         }
