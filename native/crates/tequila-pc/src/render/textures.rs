@@ -79,17 +79,18 @@ const REST_IDLE: u64 = 300;
 const REST_LOOK: u64 = 30;
 
 /// Lock-free ring size for tracking ready-table borrows by `Tex::id`.
-const USED_RING: usize = 4096;
+const USED_RING: usize = 8192;
 /// Smaller alias-pool render targets are not worth reclaiming individually.
 pub(super) const COLD_MIN_BYTES: u64 = 1 << 20;
 /// How often cold alias-pool render targets are checked in world play, and per-sweep bounds.
 const COLD_LOOK: u64 = 60;
-const COLD_BATCH_TARGETS: usize = 6;
+const COLD_BATCH_TARGETS: usize = 2;
+const COLD_BATCH_TARGETS_URGENT: usize = 6;
 /// Active world-play rest windows before cold reclamation:
-/// - `< 10 GiB` cards: 600 world frames (~20 s), or 300 (~10 s) when `Pressure::Tight`.
+/// - `< 10 GiB` cards: 1,200 world frames (~40–45 s), or 900 (~30–35 s) when `Pressure::Tight`.
 /// - `>= 10 GiB` cards: 1,800 world frames (~60 s, matching `IDLE`), or 900 when `Pressure::Tight`.
-pub(super) const COLD_REST_TIGHT: u64 = 600;
-pub(super) const COLD_REST_TIGHT_PRESSURE: u64 = 300;
+pub(super) const COLD_REST_TIGHT: u64 = 1200;
+pub(super) const COLD_REST_TIGHT_PRESSURE: u64 = 900;
 pub(super) const COLD_REST_ROOMY: u64 = 1800;
 pub(super) const COLD_REST_ROOMY_PRESSURE: u64 = 900;
 
@@ -1843,11 +1844,7 @@ impl Textures {
                         if now_play.saturating_sub(meta.evicted_at) < base.saturating_mul(2) {
                             meta.soon_returns = meta.soon_returns.saturating_add(1);
                         }
-                        let should_pin = if tight_card {
-                            meta.soon_returns >= 2 || meta.returns >= 3
-                        } else {
-                            meta.soon_returns >= 1 || meta.returns >= 2
-                        };
+                        let should_pin = meta.soon_returns >= 1 || meta.returns >= 2;
                         if should_pin && !meta.pinned {
                             meta.pinned = true;
                             self.counts.cold_pinned.fetch_add(1, Relaxed);
@@ -2269,8 +2266,11 @@ impl Textures {
     }
 
     fn reclaim_cold_with(&self, force: bool, tight_card: bool, pressure: Pressure, short: bool) -> u64 {
-        let (cap_bytes, mut excess) = if force || short || pressure == Pressure::Tight {
+        let batch_limit = if force || short { COLD_BATCH_TARGETS_URGENT } else { COLD_BATCH_TARGETS };
+        let (cap_bytes, mut excess) = if force || short {
             (128 << 20, u64::MAX)
+        } else if pressure == Pressure::Tight {
+            (64 << 20, u64::MAX)
         } else {
             let dedicated = card::get().map_or(0, |c| c.memory);
             let [used, room] = {
@@ -2280,7 +2280,7 @@ impl Textures {
             let (_, target) = super::pressure::target_for(room, dedicated);
             let high_water = target.saturating_mul(if tight_card { 88 } else { 90 }) / 100;
             let over = used >= target;
-            (if over { 128 << 20 } else { 64 << 20 }, used.saturating_sub(high_water).max(COLD_MIN_BYTES))
+            (if over { 64 << 20 } else { 32 << 20 }, used.saturating_sub(high_water).max(COLD_MIN_BYTES))
         };
         let now_play = self.play_frame.load(Relaxed);
         let base_rest = cold_base_rest(tight_card, pressure);
@@ -2314,7 +2314,7 @@ impl Textures {
         candidates.sort_unstable_by_key(|c| (std::cmp::Reverse(c.2), c.0));
         let (mut freed, mut count) = (0u64, 0usize);
         for (object, candidate, bytes, max_touched) in candidates {
-            if freed >= cap_bytes || excess == 0 || count >= COLD_BATCH_TARGETS {
+            if freed >= cap_bytes || excess == 0 || count >= batch_limit {
                 break;
             }
             let evicted = {

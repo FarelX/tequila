@@ -441,20 +441,33 @@ struct Second {
 }
 
 const TILES_PER_HEAP: usize = (HEAP / GRANULE) as usize;
-const _: () = assert!(TILES_PER_HEAP == 16);
+const _: () = assert!(TILES_PER_HEAP > 0 && TILES_PER_HEAP <= u32::BITS as usize);
 
-/// O(1) 16-bit mask tile sub-allocator packing into the fullest partially-used 1 MiB heap first
-/// (ported from Prosecco v6.5 `poolheap`, GPL-3.0-or-later) so sparse heaps drain completely
-/// instead of stranding single 64 KiB tiles across many otherwise-idle heaps.
-#[derive(Default)]
-struct TilePool {
-    /// Heaps bucketed by `free_count - 1` (`0`: 1 free / 15 used — fullest; `15`: 16 free / empty stock).
-    by_free: [BTreeSet<u32>; TILES_PER_HEAP],
-    masks: Vec<u16>,
+/// O(1) 32-bit mask tile sub-allocator (supporting 1 MiB / 16-tile and 2 MiB / 32-tile heaps)
+/// packing into the fullest partially-used heap first (ported from Prosecco v6.5 `poolheap`,
+/// GPL-3.0-or-later) so sparse heaps drain completely instead of stranding single 64 KiB tiles
+/// across many otherwise-idle heaps.
+struct TilePool<const N: usize = TILES_PER_HEAP> {
+    /// Heaps bucketed by `free_count - 1` (`0`: 1 free — fullest; `N - 1`: `N` free / empty stock).
+    by_free: [BTreeSet<u32>; N],
+    masks: Vec<u32>,
     len: usize,
 }
 
-impl TilePool {
+impl<const N: usize> Default for TilePool<N> {
+    fn default() -> Self {
+        const { assert!(N > 0 && N <= u32::BITS as usize) };
+        Self {
+            by_free: std::array::from_fn(|_| BTreeSet::new()),
+            masks: Vec::new(),
+            len: 0,
+        }
+    }
+}
+
+impl<const N: usize> TilePool<N> {
+    const FULL_MASK: u32 = if N == u32::BITS as usize { u32::MAX } else { (1u32 << N) - 1 };
+
     #[inline]
     fn len(&self) -> usize {
         self.len
@@ -473,9 +486,9 @@ impl TilePool {
     }
 
     fn insert(&mut self, (heap, tile): (u32, u32)) -> bool {
-        debug_assert!((tile as usize) < TILES_PER_HEAP);
+        debug_assert!((tile as usize) < N);
         self.ensure(heap);
-        let bit = 1u16 << tile;
+        let bit = 1u32 << tile;
         let old = self.masks[heap as usize];
         if old & bit != 0 {
             return false;
@@ -498,9 +511,9 @@ impl TilePool {
             self.by_free[count - 1].remove(&heap);
             self.len -= count;
         }
-        self.masks[heap as usize] = u16::MAX;
-        self.by_free[TILES_PER_HEAP - 1].insert(heap);
-        self.len += TILES_PER_HEAP;
+        self.masks[heap as usize] = Self::FULL_MASK;
+        self.by_free[N - 1].insert(heap);
+        self.len += N;
     }
 
     fn drop_heap(&mut self, heap: u32) {
@@ -520,7 +533,7 @@ impl TilePool {
         self.by_free[bucket].remove(&heap);
         let old = self.masks[heap as usize];
         let tile = old.trailing_zeros();
-        let next = old & !(1u16 << tile);
+        let next = old & !(1u32 << tile);
         self.masks[heap as usize] = next;
         if next != 0 {
             self.by_free[bucket - 1].insert(heap);
@@ -5026,7 +5039,7 @@ mod tests {
 
     #[test]
     fn tile_pool_packs_partially_used_heaps_before_empty_stock_heaps() {
-        let mut pool = TilePool::default();
+        let mut pool: TilePool = TilePool::default();
         pool.deal_heap(0);
         pool.deal_heap(1);
         pool.deal_heap(2);
@@ -5046,6 +5059,22 @@ mod tests {
         }
         assert_eq!(pool.len(), 16);
         pool.drop_heap(0);
+        assert!(pool.is_empty());
+    }
+
+    #[test]
+    fn tile_pool_supports_32_tile_2mib_heaps() {
+        let mut pool = TilePool::<32>::default();
+        pool.deal_heap(0);
+        pool.deal_heap(1);
+        assert_eq!(pool.len(), 64);
+        // Leave only tile 31 (MSB) free in heap 1 so fullest-fit picks bit 31 first without overflow.
+        pool.drop_heap(1);
+        assert!(pool.insert((1, 31)));
+        assert_eq!(pool.pop_fullest(), Some((1, 31)));
+        for expected in 0..32 {
+            assert_eq!(pool.pop_fullest(), Some((0, expected)));
+        }
         assert!(pool.is_empty());
     }
 }
